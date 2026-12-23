@@ -8,6 +8,8 @@ player list (allowed.json). Anyone else gets 403.
   POST   /campaigns        {"name"} appends; 200 with the list, 409 if it exists
   PUT    /campaigns        body is the whole list (unique names, 1-60 chars); 200 with it
   GET    /ruleset          200 ruleset.json (404 if missing)
+  GET    /dnd/bootstrap    private catalog and the signed-in account's D&D roster
+  PUT    /dnd/character    versioned roster saved under the Google account subject
 S3: allowed.json ({"emails": [...]}, missing = nobody), characters/{id}.json, campaigns.json (missing = []), ruleset.json (uploaded separately).
 """
 import json
@@ -16,6 +18,7 @@ import re
 from urllib.parse import unquote
 
 import boto3
+from botocore.exceptions import ClientError
 
 BUCKET = os.environ["BUCKET"]
 s3 = boto3.client("s3")
@@ -80,6 +83,75 @@ def get_ruleset():
         return error(404, "ruleset.json not found in the bucket")
 
 
+def read_dnd_save(key):
+    try:
+        saved = s3.get_object(Bucket=BUCKET, Key=key)
+    except s3.exceptions.NoSuchKey:
+        return None, None
+    return json.loads(saved["Body"].read()), saved["ETag"]
+
+
+def is_dnd_roster(record):
+    if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 2:
+        return False
+    entries = record.get("characters")
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 12:
+        return False
+    ids = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        character_id = entry.get("id")
+        if not isinstance(character_id, str) or not ID.fullmatch(character_id) or character_id in ids:
+            return False
+        character = entry.get("record")
+        if (not isinstance(character, dict) or type(character.get("version")) is not int
+                or character["version"] != 1 or not isinstance(character.get("fields"), dict)):
+            return False
+        ids.add(character_id)
+    return isinstance(record.get("active"), str) and record["active"] in ids
+
+
+def dnd(parts, event, claims, method):
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", sub):
+        return error(403, "invalid subject")
+    key = f"dnd/characters/{sub}.json"
+    if (method, *parts) == ("GET", "dnd", "bootstrap"):
+        try:
+            seed = read_json("dnd/catalog.json", None)
+        except ValueError:
+            return error(503, "dnd/catalog.json is not valid JSON")
+        if not isinstance(seed, dict) or not all(isinstance(seed.get(key), dict) for key in ("catalog", "colleges")):
+            return error(503, "Upload a catalog with catalog and colleges objects to dnd/catalog.json")
+        character, revision = read_dnd_save(key)
+        return respond(200, {
+            "catalog": seed.get("catalog"), "colleges": seed.get("colleges"), "races": seed.get("races", {}),
+            "character": character, "revision": revision, "subject": sub,
+        })
+    if (method, *parts) != ("PUT", "dnd", "character"):
+        return error(404, "no such route")
+    roster, err = body_json(event)
+    if err:
+        return err
+    if not is_dnd_roster(roster):
+        return error(400, "invalid character roster")
+    revision = roster.pop("revision", None)
+    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r'"[A-Za-z0-9-]{1,128}"', revision)):
+        return error(400, "invalid save revision")
+    condition = {"IfMatch": revision} if revision is not None else {"IfNoneMatch": "*"}
+    try:
+        payload = json.dumps(roster, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        saved = s3.put_object(Bucket=BUCKET, Key=key, Body=payload, ContentType="application/json", **condition)
+    except (ValueError, RecursionError):
+        return error(400, "body is not valid JSON")
+    except ClientError as exc:
+        if exc.response["ResponseMetadata"]["HTTPStatusCode"] not in (409, 412):
+            raise
+        return error(409, "Character roster changed since it was loaded")
+    return respond(200, {"revision": saved["ETag"]})
+
+
 def get(parts, event):
     routes = {("characters",): list_characters, ("ruleset",): get_ruleset}
     if tuple(parts) in routes:
@@ -103,7 +175,7 @@ def post(parts, event):
 def body_json(event):
     try:
         return json.loads(event.get("body") or ""), None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, error(400, "body is not valid JSON")
 
 
@@ -138,20 +210,29 @@ METHODS = {"GET": get, "POST": post, "PUT": put, "DELETE": delete}
 
 
 def handler(event, context):
+    # Split before decoding so an encoded slash cannot add path segments.
+    parts = [unquote(p) for p in event["rawPath"].strip("/").split("/")]
+    response = dispatch(event, parts)
+    if parts[0] == "dnd":
+        response["headers"]["Cache-Control"] = "no-store"
+    return response
+
+
+def dispatch(event, parts):
     claims = event["requestContext"]["authorizer"]["jwt"]["claims"]
     if str(claims.get("email_verified")).lower() != "true":
         return error(403, "that Google account's email is not verified")
     email = claims["email"].lower()
     if email not in [e.lower() for e in read_json(ALLOWED, {}).get("emails", [])]:
         return error(403, f"{email} is not on the player list; ask the GM")
+    name = event["requestContext"]["http"]["method"]
+    if parts[0] == "dnd":
+        return dnd(parts, event, claims, name)
     if len(event.get("body") or "") > MAX_BODY:
         return error(413, "body too large")
-    name = event["requestContext"]["http"]["method"]
     method = METHODS.get(name)
     if not method:
         return error(405, "method not allowed")
-    # split before decoding so an encoded slash can't add path segments
-    parts = [unquote(p) for p in event["rawPath"].strip("/").split("/")]
     if (name, *parts) == ("GET", "me"):
         return respond(200, {"email": email})
     return method(parts, event)
