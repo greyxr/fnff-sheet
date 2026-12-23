@@ -224,7 +224,7 @@ def dispatch(event, parts):
         return error(403, "that Google account's email is not verified")
     email = claims["email"].lower()
     if email not in [e.lower() for e in read_json(ALLOWED, {}).get("emails", [])]:
-        return error(403, f"{email} is not on the player list; ask the GM")
+        return error(403, f"{email} is not on the player list")
     name = event["requestContext"]["http"]["method"]
     if parts[0] == "dnd":
         return dnd(parts, event, claims, name)
